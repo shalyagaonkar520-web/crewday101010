@@ -19,9 +19,12 @@
  *      with `pending_payment` / `pending`.
  *   2. `createOrderCore` creates a Razorpay order for the EVENT's price and
  *      stores the order id on the registration.
- *   3. After Checkout succeeds, Razorpay calls the webhook. Only that webhook —
- *      the Admin SDK, after verifying the signature and re-checking the amount —
- *      confirms the registration. The browser never does.
+ *   3. After Checkout succeeds, the browser sends the callback payload
+ *      (`razorpay_order_id`, `razorpay_payment_id`, `razorpay_signature`) to
+ *      `POST /api/razorpay-verify`, which verifies the HMAC signature, queries
+ *      Razorpay's Payments API, and confirms the registration in a transaction.
+ *      Razorpay's signed webhook (`POST /api/razorpay-webhook`) also runs the
+ *      same idempotent confirmation so payments never get stuck if a tab closes.
  */
 
 import { FieldValue, type Firestore, type Transaction } from 'firebase-admin/firestore'
@@ -31,12 +34,14 @@ import {
   extractPaymentEntity,
   paymentMismatchReason,
   toPaise,
+  verifyCheckoutSignature,
   verifyWebhookSignature,
   type PaymentEntity,
   type PaymentMismatch,
 } from '../../functions/src/razorpay.js'
 
 const ORDERS_URL = 'https://api.razorpay.com/v1/orders'
+const PAYMENTS_URL = 'https://api.razorpay.com/v1/payments'
 
 /** Firestore auto ids and `eventId__uid` ids; also keeps a path out of the id. */
 const DOC_ID = /^[A-Za-z0-9_-]{1,200}$/
@@ -215,6 +220,60 @@ export interface OrderRouteDeps {
 }
 
 /**
+ * The Android app (Capacitor) serves its pages from `https://localhost`, so its
+ * calls here are cross-origin. Only that origin is let in; the caller is still
+ * identified by the Bearer token, never by cookies.
+ */
+const APP_ORIGIN = 'https://localhost'
+
+export function withAppCors(request: Request, response: Response): Response {
+  if (request.headers.get('Origin') !== APP_ORIGIN) return response
+  const headers = new Headers(response.headers)
+  headers.set('Access-Control-Allow-Origin', APP_ORIGIN)
+  headers.append('Vary', 'Origin')
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  })
+}
+
+export function appCorsOptions(request: Request): Response {
+  if (request.headers.get('Origin') !== APP_ORIGIN) return methodNotAllowed()
+  return new Response(null, {
+    status: 204,
+    headers: {
+      'Access-Control-Allow-Origin': APP_ORIGIN,
+      'Access-Control-Allow-Methods': 'POST',
+      'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+      'Access-Control-Max-Age': '600',
+      Vary: 'Origin',
+    },
+  })
+}
+
+async function authenticateMemberPost(
+  request: Request,
+  deps: OrderRouteDeps,
+): Promise<{ uid: string; keys: { keyId: string; keySecret: string } }> {
+  const keys = deps.razorpay()
+  if (!keys) throw new NotConfiguredError()
+
+  const idToken = /^Bearer\s+(\S+)$/i.exec(request.headers.get('authorization') ?? '')?.[1]
+  if (!idToken) throw new ApiError(401, 'Sign in to pay online.')
+
+  let uid: string
+  try {
+    uid = (await deps.verifyIdToken(idToken)).uid
+  } catch (error) {
+    if (error instanceof NotConfiguredError) throw error
+    throw new ApiError(401, 'Your session has expired. Sign in again.')
+  }
+  if (!uid) throw new ApiError(401, 'Your session has expired. Sign in again.')
+  return { uid, keys }
+}
+
+/**
  * POST /api/razorpay-order. Order of checks: method, configuration, bearer
  * token, body shape — and only then the database.
  */
@@ -222,20 +281,7 @@ export async function handleOrderRequest(request: Request, deps: OrderRouteDeps)
   if (request.method !== 'POST') return methodNotAllowed()
 
   try {
-    const keys = deps.razorpay()
-    if (!keys) throw new NotConfiguredError()
-
-    const idToken = /^Bearer\s+(\S+)$/i.exec(request.headers.get('authorization') ?? '')?.[1]
-    if (!idToken) throw new ApiError(401, 'Sign in to pay online.')
-
-    let uid: string
-    try {
-      uid = (await deps.verifyIdToken(idToken)).uid
-    } catch (error) {
-      if (error instanceof NotConfiguredError) throw error
-      throw new ApiError(401, 'Your session has expired. Sign in again.')
-    }
-    if (!uid) throw new ApiError(401, 'Your session has expired. Sign in again.')
+    const { uid, keys } = await authenticateMemberPost(request, deps)
 
     let registrationId: unknown
     try {
@@ -258,6 +304,208 @@ export async function handleOrderRequest(request: Request, deps: OrderRouteDeps)
     return json(200, order)
   } catch (error) {
     return errorResponse(error, 'Razorpay order request failed')
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/*                         Checkout callback verification                     */
+/* -------------------------------------------------------------------------- */
+
+export interface VerifyPaymentInput {
+  db: DbSource
+  /** Verified Firebase uid of the caller. */
+  uid: string
+  registrationId: string
+  razorpayOrderId: string
+  razorpayPaymentId: string
+  razorpaySignature: string
+  razorpay: { keyId: string; keySecret: string }
+  fetchImpl?: typeof fetch
+}
+
+export interface VerifyPaymentResult {
+  status: 'confirmed' | 'already_processed' | 'pending_capture'
+}
+
+interface RazorpayPaymentResponse {
+  id?: unknown
+  order_id?: unknown
+  amount?: unknown
+  currency?: unknown
+  status?: unknown
+}
+
+/**
+ * Verify a Razorpay Checkout callback, re-check the payment directly with
+ * Razorpay's Payments API, and confirm the registration atomically.
+ *
+ * Signature verification runs before any database or network work. If Razorpay
+ * reports the payment as `authorized` (capture pending), we return
+ * `pending_capture` without unlocking the QR so the webhook finishes confirmation.
+ */
+export async function verifyPaymentCore(input: VerifyPaymentInput): Promise<VerifyPaymentResult> {
+  const { uid, registrationId, razorpayOrderId, razorpayPaymentId, razorpaySignature, razorpay } = input
+  const fetchImpl = input.fetchImpl ?? fetch
+
+  if (
+    !DOC_ID.test(registrationId) ||
+    !DOC_ID.test(razorpayPaymentId) ||
+    !razorpayOrderId ||
+    !razorpaySignature
+  ) {
+    throw new ApiError(400, 'Valid payment verification details are required.')
+  }
+
+  if (!verifyCheckoutSignature(razorpayOrderId, razorpayPaymentId, razorpaySignature, razorpay.keySecret)) {
+    console.warn(`Razorpay callback rejected for registration ${registrationId}: bad signature`)
+    throw new ApiError(400, 'Payment signature could not be verified.')
+  }
+
+  const db = resolveDb(input.db)
+  const registrationRef = db.collection('registrations').doc(registrationId)
+  const registrationSnapshot = await registrationRef.get()
+  if (!registrationSnapshot.exists) throw new ApiError(404, 'Registration not found.')
+  const registration = registrationSnapshot.data() ?? {}
+
+  if (registration.userId !== uid) throw new ApiError(403, 'This registration is not yours.')
+
+  // If the signed webhook already confirmed this order/payment, succeed idempotently.
+  if (
+    registration.paymentStatus === 'paid' &&
+    registration.registrationStatus === 'confirmed' &&
+    registration.razorpayOrderId === razorpayOrderId
+  ) {
+    return { status: 'already_processed' }
+  }
+
+  if (
+    registration.registrationStatus !== 'pending_payment' ||
+    registration.paymentStatus !== 'pending'
+  ) {
+    throw new ApiError(409, 'This registration is not awaiting payment.')
+  }
+
+  if (registration.razorpayOrderId !== razorpayOrderId) {
+    throw new ApiError(409, 'This payment does not match the current order for this registration.')
+  }
+
+  let response: Response
+  try {
+    response = await fetchImpl(`${PAYMENTS_URL}/${encodeURIComponent(razorpayPaymentId)}`, {
+      method: 'GET',
+      headers: {
+        Authorization: `Basic ${Buffer.from(`${razorpay.keyId}:${razorpay.keySecret}`).toString('base64')}`,
+      },
+      signal: AbortSignal.timeout(15_000),
+    })
+  } catch {
+    console.error(`Razorpay payment lookup failed for registration ${registrationId}`)
+    throw new ApiError(502, 'Could not verify the payment with Razorpay. Try again.')
+  }
+
+  if (!response.ok) {
+    const detail = await response.text().catch(() => '')
+    console.error(
+      `Razorpay payment lookup returned ${response.status} for registration ${registrationId}`,
+      detail.slice(0, 300),
+    )
+    throw new ApiError(502, 'Could not verify the payment with Razorpay. Try again.')
+  }
+
+  const payment = (await response.json().catch(() => ({}))) as RazorpayPaymentResponse
+  if (
+    payment.id !== razorpayPaymentId ||
+    payment.order_id !== razorpayOrderId ||
+    typeof payment.amount !== 'number' ||
+    !Number.isSafeInteger(payment.amount) ||
+    typeof payment.currency !== 'string' ||
+    typeof payment.status !== 'string'
+  ) {
+    console.error(`Razorpay returned an unexpected payment payload for registration ${registrationId}`)
+    throw new ApiError(502, 'Could not verify the payment with Razorpay. Try again.')
+  }
+
+  if (payment.status === 'authorized') {
+    return { status: 'pending_capture' }
+  }
+
+  if (payment.status !== 'captured') {
+    throw new ApiError(409, 'Payment has not been completed yet.')
+  }
+
+  const outcome = await applyCapturedPayment(db, {
+    event: 'payment.captured',
+    paymentId: razorpayPaymentId,
+    orderId: razorpayOrderId,
+    amount: payment.amount,
+    currency: payment.currency,
+    status: 'captured',
+    registrationId,
+  })
+
+  if (outcome === 'confirmed' || outcome === 'already_processed') {
+    console.info(`Razorpay callback ${outcome} payment ${razorpayPaymentId} for ${registrationId}`)
+    return { status: outcome }
+  }
+
+  throw new ApiError(
+    409,
+    'This payment could not be applied to your registration. Please contact the organiser with your payment ID.',
+  )
+}
+
+/**
+ * POST /api/razorpay-verify. Verifies Razorpay Checkout's callback signature
+ * and server-side payment capture status before unlocking the QR ticket.
+ */
+export async function handleVerifyRequest(request: Request, deps: OrderRouteDeps): Promise<Response> {
+  if (request.method !== 'POST') return methodNotAllowed()
+
+  try {
+    const { uid, keys } = await authenticateMemberPost(request, deps)
+
+    let body: Record<string, unknown> | null = null
+    try {
+      const parsed: unknown = await request.json()
+      if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+        body = parsed as Record<string, unknown>
+      }
+    } catch {
+      body = null
+    }
+    if (!body) throw new ApiError(400, 'Valid payment verification details are required.')
+
+    const registrationId = body.registrationId
+    const razorpayOrderId = body.razorpay_order_id
+    const razorpayPaymentId = body.razorpay_payment_id
+    const razorpaySignature = body.razorpay_signature
+
+    if (
+      typeof registrationId !== 'string' ||
+      typeof razorpayOrderId !== 'string' ||
+      typeof razorpayPaymentId !== 'string' ||
+      typeof razorpaySignature !== 'string' ||
+      !DOC_ID.test(registrationId) ||
+      !DOC_ID.test(razorpayPaymentId) ||
+      !razorpayOrderId ||
+      !razorpaySignature
+    ) {
+      throw new ApiError(400, 'Valid payment verification details are required.')
+    }
+
+    const result = await verifyPaymentCore({
+      db: deps.getDb,
+      uid,
+      registrationId,
+      razorpayOrderId,
+      razorpayPaymentId,
+      razorpaySignature,
+      razorpay: keys,
+      fetchImpl: deps.fetchImpl,
+    })
+    return json(result.status === 'pending_capture' ? 202 : 200, result)
+  } catch (error) {
+    return errorResponse(error, 'Razorpay payment verification failed')
   }
 }
 

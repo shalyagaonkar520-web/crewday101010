@@ -1,5 +1,5 @@
 import { QRCodeCanvas } from 'qrcode.react'
-import { Calendar, MapPin } from 'lucide-react'
+import { Calendar, Lock, MapPin, XCircle } from 'lucide-react'
 import { Badge } from '@/components/ui/Card'
 import type { Registration } from '@/types'
 import { buildQrPayload } from '@/utils/ids'
@@ -20,12 +20,14 @@ function StatusBadge({ registration }: { registration: Registration }) {
  *
  * The QR encodes `CDQR1|registrationId|qrToken` and nothing else — no name, no
  * phone, no email — so a photo of someone's ticket leaks no personal data. The
- * code is greyed out once it can no longer be scanned.
+ * QR is only rendered once `registrationStatus === 'confirmed'` (payment
+ * verified for paid events, or immediate for free events), and is greyed out
+ * once checked in.
  */
 export function QRTicket({ registration }: { registration: Registration }) {
-  const scannable =
-    registration.registrationStatus === 'confirmed' &&
-    registration.attendanceStatus !== 'checked_in'
+  const confirmed = registration.registrationStatus === 'confirmed'
+  const scannable = confirmed && registration.attendanceStatus !== 'checked_in'
+  const cancelled = registration.registrationStatus === 'cancelled'
 
   return (
     <div className="overflow-hidden rounded-card bg-surface shadow-lift ring-1 ring-ink-100/70">
@@ -62,29 +64,54 @@ export function QRTicket({ registration }: { registration: Registration }) {
       </div>
 
       <div className="flex flex-col items-center gap-4 px-5 pb-6">
-        <div
-          className={
-            scannable
-              ? 'rounded-3xl bg-[#fffdf8] p-6 shadow-soft'
-              : 'rounded-3xl bg-ink-100 p-6 opacity-40 grayscale'
-          }
-        >
-          <QRCodeCanvas
-            value={buildQrPayload(registration.id, registration.qrToken)}
-            size={196}
-            level="M"
-            marginSize={2}
-            title="CrewDay ticket QR code"
-          />
-        </div>
+        {confirmed ? (
+          <div
+            className={
+              scannable
+                ? 'rounded-3xl bg-[#fffdf8] p-6 shadow-soft'
+                : 'rounded-3xl bg-ink-100 p-6 opacity-40 grayscale'
+            }
+          >
+            <QRCodeCanvas
+              value={buildQrPayload(registration.id, registration.qrToken)}
+              size={196}
+              level="M"
+              marginSize={2}
+              title="CrewDay ticket QR code"
+            />
+          </div>
+        ) : (
+          <div
+            data-testid="qr-locked"
+            className="flex h-[244px] w-[244px] flex-col items-center justify-center gap-3 rounded-3xl border-2 border-dashed border-ink-200 bg-ink-50 p-6 text-center"
+          >
+            <span className="flex h-12 w-12 items-center justify-center rounded-2xl bg-surface text-ink-500 shadow-soft">
+              {cancelled ? <XCircle size={24} aria-hidden /> : <Lock size={24} aria-hidden />}
+            </span>
+            <p className="font-display text-base font-bold text-ink-800">
+              {cancelled
+                ? 'Ticket cancelled'
+                : registration.registrationStatus === 'waitlisted'
+                  ? 'QR locked'
+                  : 'QR ticket locked'}
+            </p>
+            <p className="text-xs leading-relaxed text-ink-500">
+              {cancelled
+                ? 'This QR code is disabled.'
+                : registration.registrationStatus === 'waitlisted'
+                  ? 'Your QR unlocks if a seat opens up.'
+                  : 'Complete your payment below to unlock your entry QR code.'}
+            </p>
+          </div>
+        )}
 
         {!scannable ? (
           <p className="text-center text-sm font-medium text-ink-500">
             {registration.attendanceStatus === 'checked_in'
               ? `Checked in at ${formatClockTime(registration.checkInTime)}`
-              : registration.registrationStatus === 'cancelled'
+              : cancelled
                 ? 'This registration was cancelled.'
-                : 'Your QR code activates once payment is confirmed.'}
+                : 'Your QR code unlocks once payment is confirmed.'}
           </p>
         ) : (
           <p className="w-full rounded-2xl bg-sky-50 px-4 py-3 text-center text-sm text-sky-700">

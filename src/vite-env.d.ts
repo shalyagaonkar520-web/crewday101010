@@ -12,7 +12,7 @@ interface ImportMetaEnv {
   readonly VITE_USE_FIREBASE_EMULATORS: string
   /** Public support address shown on the privacy and account-deletion pages. */
   readonly VITE_SUPPORT_EMAIL?: string
-  /** "true" shows the Razorpay online checkout button (needs deployed Functions). */
+  /** Set to "false" to disable Razorpay online checkout and use manual UPI only. */
   readonly VITE_ONLINE_PAYMENTS?: string
 }
 

@@ -2,12 +2,12 @@
 
 > **Status: written and tested, but never run against real Razorpay.**
 > The pure helpers in `functions/src/razorpay.ts` (signatures, amounts, payload
-> parsing) are covered by `npm run test:unit`. The two Vercel API routes
-> (`api/razorpay-order.ts`, `api/razorpay-webhook.ts`) are covered by unit tests
-> and by emulator tests of the Firestore logic with a faked Razorpay reply
-> (`tests/paymentsApi.*.test.ts`). None of it has talked to Razorpay's real API
-> or been deployed. Treat the whole flow as **unverified until test-mode
-> payments succeed end to end** (step 7).
+> parsing) are covered by `npm run test:unit`. The Vercel API routes
+> (`api/razorpay-order.ts`, `api/razorpay-verify.ts`, `api/razorpay-webhook.ts`)
+> are covered by unit tests and by emulator tests of the Firestore logic with a
+> faked Razorpay reply (`tests/paymentsApi.*.test.ts`). None of it has talked to
+> Razorpay's real API in CI. Treat the whole flow as **unverified until
+> test-mode payments succeed end to end** (step 7).
 
 The server side runs as **Vercel API routes** on the same domain as the app. No
 Firebase Blaze plan is needed: the project stays on the free Spark plan. Until
@@ -31,14 +31,20 @@ UPI payment by hand.
    Razorpay order and stores `razorpayOrderId` on the registration. It returns
    `{ orderId, amount, currency, keyId }`; the key id is public and comes from
    the route, not from a `VITE_` variable.
-3. The member pays in Razorpay Checkout.
-4. Razorpay calls `POST /api/razorpay-webhook`. The route reads the raw body,
-   verifies the `X-Razorpay-Signature` HMAC before parsing anything, then inside
-   a Firestore transaction re-checks amount, currency, order id and status before
-   marking the registration `paid` / `confirmed`. The browser can never confirm a
+3. The member pays in Razorpay Checkout (Google Pay, PhonePe, Paytm, any UPI
+   app, card or netbanking).
+4. Checkout's callback sends `{ registrationId, razorpay_order_id, razorpay_payment_id, razorpay_signature }`
+   to `POST /api/razorpay-verify`, which verifies the HMAC signature with
+   `RAZORPAY_KEY_SECRET`, re-checks the payment status directly with Razorpay's
+   Payments API, and confirms the registration inside a Firestore transaction.
+5. Razorpay also calls `POST /api/razorpay-webhook`. The route reads the raw
+   body, verifies the `X-Razorpay-Signature` HMAC before parsing anything, then
+   inside a Firestore transaction re-checks amount, currency, order id and
+   status before marking the registration `paid` / `confirmed` (a clean no-op if
+   `/api/razorpay-verify` already confirmed it). The browser can never confirm a
    payment itself, and members cannot write payment fields (see
    `firestore.rules`).
-5. Anything that cannot be confirmed is written to the `paymentIssues`
+6. Anything that cannot be confirmed is written to the `paymentIssues`
    collection for a manual refund (see *Refunds*).
 
 The routes use the Firebase **Admin SDK** with a service account, which bypasses
@@ -94,14 +100,12 @@ Optional: `FIREBASE_PROJECT_ID` (defaults to `crewday-2657d`).
 If any of these is missing the routes answer `503 Online payments are not set up
 yet` and the app tells the member to pay by UPI instead; nothing crashes.
 
-## 4. Switch the button on in the app
+## 4. Optional: switch online checkout off
 
-The app only shows the pay button when the public build flag is set. Add
-`VITE_ONLINE_PAYMENTS=true` (Production, and Preview if wanted) in the same
-Vercel settings page. This is a public flag, not a secret. Leave it unset (or
-`false`) while the variables above are not in place.
-
-Then **redeploy** (Deployments → Redeploy). Variables only take effect on a new
+Online checkout through Razorpay is **enabled by default** (`ONLINE_PAYMENTS`
+is `true` unless `VITE_ONLINE_PAYMENTS=false`). If you ever want to fall back to
+organiser-confirmed manual UPI only, set `VITE_ONLINE_PAYMENTS=false` in the
+same Vercel settings page and redeploy. Variables only take effect on a new
 deployment, and `VITE_` values are baked in at build time.
 
 ## 5. Register the webhook in Razorpay
