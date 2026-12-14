@@ -137,12 +137,13 @@ export const REFUND_CREDIT_BUSINESS_DAYS = '5–7'
 export const GRIEVANCE_REPLY_BUSINESS_DAYS = 5
 
 /**
- * Whether the online (Razorpay) checkout button is offered. It stays off until
- * the Vercel API routes behind it (api/razorpay-*.ts) have their server-only
- * keys set; see docs/razorpay-setup.md. UPI payments confirmed by the organiser work
- * regardless of this flag.
+ * Whether the online (Razorpay) checkout is offered. On by default now that the
+ * production Vercel project has its Razorpay keys and webhook (see
+ * docs/razorpay-setup.md); with it on, Razorpay is the only way to pay and the
+ * seat is confirmed by the signed webhook. Set VITE_ONLINE_PAYMENTS=false to fall
+ * back to paying the organiser by UPI.
  */
-export const ONLINE_PAYMENTS = import.meta.env.VITE_ONLINE_PAYMENTS === 'true'
+export const ONLINE_PAYMENTS = import.meta.env.VITE_ONLINE_PAYMENTS !== 'false'
 
 /**
  * The one public address of the site, used for canonical links and share cards.
