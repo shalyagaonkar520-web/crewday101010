@@ -4,6 +4,7 @@ import type { Firestore } from 'firebase-admin/firestore'
 import {
   NotConfiguredError,
   handleOrderRequest,
+  handleVerifyRequest,
   handleWebhookCore,
   handleWebhookRequest,
   type OrderRouteDeps,
@@ -17,6 +18,7 @@ import {
   webhookSecretFrom,
 } from '../api/_lib/runtime'
 import * as orderRoute from '../api/razorpay-order'
+import * as verifyRoute from '../api/razorpay-verify'
 import * as webhookRoute from '../api/razorpay-webhook'
 
 /**
@@ -141,6 +143,79 @@ describe('POST /api/razorpay-order', () => {
 
   it('the real route refuses other methods', async () => {
     expect((await orderRoute.GET(orderRequest({ method: 'GET' }))).status).toBe(405)
+  })
+})
+
+/* ------------------------------ verify route ------------------------------ */
+
+function verifyRequest(init: { method?: string; auth?: string; body?: string } = {}) {
+  const method = init.method ?? 'POST'
+  return new Request('https://example.test/api/razorpay-verify', {
+    method,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(init.auth ? { Authorization: init.auth } : {}),
+    },
+    body:
+      method === 'GET'
+        ? undefined
+        : (init.body ??
+          JSON.stringify({
+            registrationId: 'event-1__member-uid',
+            razorpay_order_id: 'order_1',
+            razorpay_payment_id: 'pay_1',
+            razorpay_signature: sign('order_1|pay_1', 'test-key-secret'),
+          })),
+  })
+}
+
+describe('POST /api/razorpay-verify', () => {
+  it.each(['GET', 'PUT', 'DELETE'])('answers 405 to %s', async (method) => {
+    const deps = orderDeps()
+    const response = await handleVerifyRequest(verifyRequest({ method, auth: 'Bearer good-token' }), deps)
+    expect(response.status).toBe(405)
+    expect(deps.verifyIdToken).not.toHaveBeenCalled()
+  })
+
+  it('answers 401 without a bearer token', async () => {
+    const response = await handleVerifyRequest(verifyRequest(), orderDeps())
+    expect(response.status).toBe(401)
+    expect(trapDb).not.toHaveBeenCalled()
+  })
+
+  it('answers 400 to missing fields or a forged callback signature without touching the database', async () => {
+    for (const body of [
+      'not json',
+      '{}',
+      JSON.stringify({
+        registrationId: 'a/b',
+        razorpay_order_id: 'order_1',
+        razorpay_payment_id: 'pay_1',
+        razorpay_signature: sign('order_1|pay_1', 'test-key-secret'),
+      }),
+      JSON.stringify({
+        registrationId: 'event-1__member-uid',
+        razorpay_order_id: 'order_1',
+        razorpay_payment_id: 'pay_1',
+        razorpay_signature: sign('order_1|pay_1', 'wrong-secret'),
+      }),
+    ]) {
+      const response = await handleVerifyRequest(
+        verifyRequest({ auth: 'Bearer good-token', body }),
+        orderDeps(),
+      )
+      expect(response.status).toBe(400)
+    }
+    expect(trapDb).not.toHaveBeenCalled()
+  })
+
+  it('the real route is a 503 (not a crash) with no environment configured', async () => {
+    for (const name of ['RAZORPAY_KEY_ID', 'RAZORPAY_KEY_SECRET', 'FIREBASE_SERVICE_ACCOUNT_JSON']) {
+      vi.stubEnv(name, '')
+    }
+    const response = await verifyRoute.POST(verifyRequest({ auth: 'Bearer good-token' }))
+    expect(response.status).toBe(503)
+    expect((await verifyRoute.GET(verifyRequest({ method: 'GET' }))).status).toBe(405)
   })
 })
 

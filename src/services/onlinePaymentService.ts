@@ -5,12 +5,12 @@ import type { Registration } from '@/types'
 /**
  * Online payment through Razorpay Checkout.
  *
- * Nothing here decides that a payment succeeded. The browser asks the
- * `/api/razorpay-order` route for an order (the route reads the price from the
- * event, so no amount is ever sent from here), shows Razorpay's own checkout,
- * and then waits. The seat is confirmed by the signed `/api/razorpay-webhook`
- * route, and the page learns of it through the live registration subscription
- * it already has.
+ * Nothing here decides that a payment succeeded. The browser asks
+ * `/api/razorpay-order` for an order (the route reads the price from the
+ * event, so no amount is ever sent from here), shows Razorpay's checkout, and
+ * forwards the signed callback payload to `/api/razorpay-verify`. Only the
+ * server — via callback verification or the signed `/api/razorpay-webhook` —
+ * marks the registration paid and unlocks the QR ticket.
  */
 
 const CHECKOUT_SRC = 'https://checkout.razorpay.com/v1/checkout.js'
@@ -31,6 +31,17 @@ export interface RazorpayOrder {
   keyId: string
 }
 
+export interface RazorpayCheckoutSuccess {
+  razorpay_payment_id: string
+  razorpay_order_id: string
+  razorpay_signature: string
+}
+
+export type CheckoutOutcome =
+  | { status: 'paid'; response: RazorpayCheckoutSuccess | null }
+  | { status: 'dismissed' }
+  | { status: 'failed' }
+
 interface CheckoutOptions {
   key: string
   amount: number
@@ -42,7 +53,7 @@ interface CheckoutOptions {
   notes: Record<string, string>
   theme: { color: string }
   config: typeof CHECKOUT_DISPLAY
-  handler: () => void
+  handler: (response?: Partial<RazorpayCheckoutSuccess>) => void
   modal: { ondismiss: () => void }
 }
 
@@ -152,19 +163,38 @@ export async function createRazorpayOrder(registrationId: string): Promise<Razor
   throw new OnlinePaymentError('order-failed', 'Could not start the payment. Please try again.')
 }
 
+function asCallbackSuccess(raw?: Partial<RazorpayCheckoutSuccess>): RazorpayCheckoutSuccess | null {
+  if (
+    raw &&
+    typeof raw.razorpay_payment_id === 'string' &&
+    raw.razorpay_payment_id.length > 0 &&
+    typeof raw.razorpay_order_id === 'string' &&
+    raw.razorpay_order_id.length > 0 &&
+    typeof raw.razorpay_signature === 'string' &&
+    raw.razorpay_signature.length > 0
+  ) {
+    return {
+      razorpay_payment_id: raw.razorpay_payment_id,
+      razorpay_order_id: raw.razorpay_order_id,
+      razorpay_signature: raw.razorpay_signature,
+    }
+  }
+  return null
+}
+
 /**
- * Open Razorpay's checkout for an order. Resolves `paid` when the checkout
- * reports success (the seat is still confirmed by the server afterwards),
- * `dismissed` if the person closes it, or `failed` if the payment is declined.
+ * Open Razorpay's checkout for an order. Resolves `{ status: 'paid', response }`
+ * when Checkout's callback runs (still verified on the server before unlocking
+ * the QR), `{ status: 'dismissed' }` if closed, or `{ status: 'failed' }` if declined.
  */
 export function openCheckout(
   order: RazorpayOrder,
   registration: Registration,
-): Promise<'paid' | 'dismissed' | 'failed'> {
+): Promise<CheckoutOutcome> {
   return new Promise((resolve) => {
     const Razorpay = window.Razorpay
     if (!Razorpay) {
-      resolve('failed')
+      resolve({ status: 'failed' })
       return
     }
     const checkout = new Razorpay({
@@ -182,10 +212,56 @@ export function openCheckout(
       notes: { registrationId: registration.id },
       theme: { color: '#ec4899' },
       config: CHECKOUT_DISPLAY,
-      handler: () => resolve('paid'),
-      modal: { ondismiss: () => resolve('dismissed') },
+      handler: (response) => resolve({ status: 'paid', response: asCallbackSuccess(response) }),
+      modal: { ondismiss: () => resolve({ status: 'dismissed' }) },
     })
-    checkout.on('payment.failed', () => resolve('failed'))
+    checkout.on('payment.failed', () => resolve({ status: 'failed' }))
     checkout.open()
   })
+}
+
+/**
+ * Send Razorpay Checkout's signed callback to `/api/razorpay-verify` so the
+ * server verifies the signature and Razorpay payment status and unlocks the QR.
+ * Transient errors fall back to `'pending_capture'` so the webhook can finish.
+ */
+export async function verifyRazorpayPayment(
+  registrationId: string,
+  payment: RazorpayCheckoutSuccess,
+): Promise<'confirmed' | 'pending_capture'> {
+  const idToken = await auth.currentUser?.getIdToken().catch(() => undefined)
+  if (!idToken) {
+    throw new OnlinePaymentError('unauthenticated', 'Please sign in again to verify your payment.')
+  }
+
+  let response: Response
+  try {
+    response = await fetch(`${API_ORIGIN}/api/razorpay-verify`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${idToken}` },
+      body: JSON.stringify({ registrationId, ...payment }),
+    })
+  } catch {
+    return 'pending_capture'
+  }
+
+  if (response.status === 200) {
+    const data = (await response.json().catch(() => null)) as { status?: string } | null
+    if (data?.status === 'confirmed' || data?.status === 'already_processed') return 'confirmed'
+    return 'pending_capture'
+  }
+  if (response.status === 202) return 'pending_capture'
+
+  if (response.status === 401) {
+    throw new OnlinePaymentError('unauthenticated', 'Please sign in again to verify your payment.')
+  }
+  if (response.status === 400 || response.status === 403 || response.status === 409) {
+    const data = (await response.json().catch(() => null)) as { error?: string } | null
+    throw new OnlinePaymentError(
+      'verification-failed',
+      data?.error || 'Could not verify your payment. Please contact the organiser.',
+    )
+  }
+
+  return 'pending_capture'
 }

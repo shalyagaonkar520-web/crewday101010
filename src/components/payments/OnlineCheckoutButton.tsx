@@ -9,6 +9,7 @@ import {
   loadCheckoutScript,
   openCheckout,
   OnlinePaymentError,
+  verifyRazorpayPayment,
 } from '@/services/onlinePaymentService'
 import { formatPrice } from '@/utils/format'
 import type { Registration } from '@/types'
@@ -16,7 +17,7 @@ import type { Registration } from '@/types'
 type State =
   | { status: 'idle' }
   | { status: 'preparing' }
-  | { status: 'confirming' }
+  | { status: 'confirming'; verified: boolean }
   | { status: 'slow' }
   | { status: 'error'; message: string }
 
@@ -29,11 +30,10 @@ const CONFIRM_WAIT_MS = 60_000
 /**
  * "Pay online" for a registration waiting for payment.
  *
- * Paying here never confirms the seat by itself. After Razorpay's checkout
- * reports success the button just waits: the server confirms the payment
- * (signed webhook) and the parent page, which subscribes to the registration,
- * replaces this whole panel with the ticket. If that takes unusually long the
- * person is told to keep the page and not pay twice.
+ * Paying here never confirms the seat on the client. After Razorpay's checkout
+ * reports success, the signed callback is sent to `/api/razorpay-verify` (with
+ * `/api/razorpay-webhook` as backup) and the parent page's live registration
+ * subscription unlocks the QR ticket as soon as the server confirms payment.
  */
 export function OnlineCheckoutButton({ registration }: { registration: Registration }) {
   const [state, setState] = useState<State>({ status: 'idle' })
@@ -42,6 +42,7 @@ export function OnlineCheckoutButton({ registration }: { registration: Registrat
   useEffect(() => () => window.clearTimeout(timer.current), [])
 
   const start = async () => {
+    window.clearTimeout(timer.current)
     setState({ status: 'preparing' })
     try {
       const [order] = await Promise.all([
@@ -49,15 +50,23 @@ export function OnlineCheckoutButton({ registration }: { registration: Registrat
         loadCheckoutScript(),
       ])
       const outcome = await openCheckout(order, registration)
-      if (outcome === 'paid') {
-        setState({ status: 'confirming' })
+      if (outcome.status === 'paid') {
+        setState({ status: 'confirming', verified: false })
         timer.current = window.setTimeout(() => setState({ status: 'slow' }), CONFIRM_WAIT_MS)
-      } else if (outcome === 'failed') {
+        if (outcome.response) {
+          const verification = await verifyRazorpayPayment(registration.id, outcome.response)
+          if (verification === 'confirmed') {
+            window.clearTimeout(timer.current)
+            setState({ status: 'confirming', verified: true })
+          }
+        }
+      } else if (outcome.status === 'failed') {
         setState({ status: 'error', message: 'The payment did not go through. You have not been charged; please try again.' })
       } else {
         setState({ status: 'idle' })
       }
     } catch (caught) {
+      window.clearTimeout(timer.current)
       setState({
         status: 'error',
         message:
@@ -73,16 +82,20 @@ export function OnlineCheckoutButton({ registration }: { registration: Registrat
       <InlineAlert tone={state.status === 'slow' ? 'warning' : 'info'}>
         {state.status === 'slow'
           ? 'Your payment is taking longer than usual to confirm. Keep this page open and do not pay again; your ticket appears here as soon as it is confirmed. If it does not, contact the organiser with your registration ID.'
-          : 'Payment received. Waiting for Razorpay to confirm it; your QR ticket unlocks here automatically.'}
+          : state.verified
+            ? 'Payment confirmed! Unlocking your QR ticket…'
+            : 'Payment received. Waiting for Razorpay to confirm it; your QR ticket unlocks here automatically.'}
       </InlineAlert>
     )
   }
+
+  const busy = state.status === 'preparing'
 
   return (
     <div>
       <Button
         fullWidth
-        loading={state.status === 'preparing'}
+        loading={busy}
         icon={<Smartphone size={17} aria-hidden />}
         onClick={() => void start()}
       >
@@ -90,15 +103,26 @@ export function OnlineCheckoutButton({ registration }: { registration: Registrat
       </Button>
       <ul className="mt-3 flex flex-wrap justify-center gap-2" aria-label="Ways to pay">
         {PAY_WITH.map((name) => (
-          <li
-            key={name}
-            className="rounded-full bg-white px-3 py-1 text-xs font-semibold text-ink-700 ring-1 ring-ink-100"
-          >
-            {name}
+          <li key={name}>
+            <button
+              type="button"
+              disabled={busy}
+              onClick={() => void start()}
+              className="rounded-full bg-white px-3 py-1 text-xs font-semibold text-ink-700 ring-1 ring-ink-100 transition hover:bg-brand-50 hover:text-brand-700 hover:ring-brand-200 disabled:opacity-50"
+            >
+              {name}
+            </button>
           </li>
         ))}
-        <li className="inline-flex items-center gap-1 rounded-full bg-white px-3 py-1 text-xs font-semibold text-ink-700 ring-1 ring-ink-100">
-          <CreditCard size={13} aria-hidden /> Cards &amp; netbanking
+        <li>
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => void start()}
+            className="inline-flex items-center gap-1 rounded-full bg-white px-3 py-1 text-xs font-semibold text-ink-700 ring-1 ring-ink-100 transition hover:bg-brand-50 hover:text-brand-700 hover:ring-brand-200 disabled:opacity-50"
+          >
+            <CreditCard size={13} aria-hidden /> Cards &amp; netbanking
+          </button>
         </li>
       </ul>
       <p className="mt-2 text-center text-xs text-ink-500">

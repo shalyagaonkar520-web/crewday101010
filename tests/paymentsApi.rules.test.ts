@@ -14,8 +14,10 @@ import {
   ApiError,
   createOrderCore,
   handleOrderRequest,
+  handleVerifyRequest,
   handleWebhookCore,
   handleWebhookRequest,
+  verifyPaymentCore,
 } from '../api/_lib/payments'
 
 // `firebase emulators:exec` exports FIRESTORE_EMULATOR_HOST, so the suite follows
@@ -528,5 +530,173 @@ describe('order: createOrderCore', () => {
     expect(notOwner.status).toBe(403)
     expect(await notOwner.json()).toEqual({ error: 'This registration is not yours.' })
     expect((await respond(MEMBER)).status).toBe(200)
+  })
+})
+
+/* ----------------------------- verify callback ---------------------------- */
+
+const checkoutSign = (orderId: string, paymentId: string, secret = RAZORPAY.keySecret) =>
+  createHmac('sha256', secret).update(`${orderId}|${paymentId}`).digest('hex')
+
+function fakePaymentLookup(
+  reply: Record<string, unknown> = {
+    id: 'pay_1',
+    order_id: 'order_1',
+    amount: 19900,
+    currency: 'INR',
+    status: 'captured',
+  },
+) {
+  return vi.fn(async (_url: string | URL | Request) => Response.json(reply))
+}
+
+describe('verify: verifyPaymentCore', () => {
+  it('verifies the signature, fetches payment from Razorpay, and confirms the registration', async () => {
+    await seed()
+    const lookup = fakePaymentLookup()
+
+    const result = await verifyPaymentCore({
+      db,
+      uid: MEMBER,
+      registrationId: REGISTRATION_ID,
+      razorpayOrderId: 'order_1',
+      razorpayPaymentId: 'pay_1',
+      razorpaySignature: checkoutSign('order_1', 'pay_1'),
+      razorpay: RAZORPAY,
+      fetchImpl: asFetch(lookup),
+    })
+
+    expect(result).toEqual({ status: 'confirmed' })
+    expect(lookup).toHaveBeenCalledTimes(1)
+    expect(lookup.mock.calls[0][0]).toBe('https://api.razorpay.com/v1/payments/pay_1')
+    expect(await registrationData()).toMatchObject({
+      paymentStatus: 'paid',
+      registrationStatus: 'confirmed',
+      paymentMethod: 'razorpay',
+      razorpayPaymentId: 'pay_1',
+    })
+    expect(await issue('pay_1')).toBeUndefined()
+  })
+
+  it('returns already_processed if the webhook already confirmed the same order', async () => {
+    await seed({ registrationStatus: 'confirmed', paymentStatus: 'paid', razorpayPaymentId: 'pay_1' })
+    const lookup = fakePaymentLookup()
+
+    const result = await verifyPaymentCore({
+      db,
+      uid: MEMBER,
+      registrationId: REGISTRATION_ID,
+      razorpayOrderId: 'order_1',
+      razorpayPaymentId: 'pay_1',
+      razorpaySignature: checkoutSign('order_1', 'pay_1'),
+      razorpay: RAZORPAY,
+      fetchImpl: asFetch(lookup),
+    })
+
+    expect(result).toEqual({ status: 'already_processed' })
+    expect(lookup).not.toHaveBeenCalled()
+  })
+
+  it('returns pending_capture (202) and does not unlock QR when Razorpay reports authorized', async () => {
+    await seed()
+    const lookup = fakePaymentLookup({
+      id: 'pay_1',
+      order_id: 'order_1',
+      amount: 19900,
+      currency: 'INR',
+      status: 'authorized',
+    })
+
+    const response = await handleVerifyRequest(
+      new Request('https://example.test/api/razorpay-verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer t' },
+        body: JSON.stringify({
+          registrationId: REGISTRATION_ID,
+          razorpay_order_id: 'order_1',
+          razorpay_payment_id: 'pay_1',
+          razorpay_signature: checkoutSign('order_1', 'pay_1'),
+        }),
+      }),
+      {
+        razorpay: () => RAZORPAY,
+        verifyIdToken: async () => ({ uid: MEMBER }),
+        getDb: () => db,
+        fetchImpl: asFetch(lookup),
+      },
+    )
+
+    expect(response.status).toBe(202)
+    expect(await response.json()).toEqual({ status: 'pending_capture' })
+    expect(await registrationData()).toMatchObject({
+      registrationStatus: 'pending_payment',
+      paymentStatus: 'pending',
+    })
+  })
+
+  it('rejects a forged signature, wrong caller, wrong order, or amount mismatch without confirming', async () => {
+    await seed()
+
+    const badSig = await rejection(
+      verifyPaymentCore({
+        db,
+        uid: MEMBER,
+        registrationId: REGISTRATION_ID,
+        razorpayOrderId: 'order_1',
+        razorpayPaymentId: 'pay_1',
+        razorpaySignature: checkoutSign('order_1', 'pay_1', 'wrong-secret'),
+        razorpay: RAZORPAY,
+        fetchImpl: asFetch(fakePaymentLookup()),
+      }),
+    )
+    expect(badSig.status).toBe(400)
+
+    const wrongOwner = await rejection(
+      verifyPaymentCore({
+        db,
+        uid: OTHER,
+        registrationId: REGISTRATION_ID,
+        razorpayOrderId: 'order_1',
+        razorpayPaymentId: 'pay_1',
+        razorpaySignature: checkoutSign('order_1', 'pay_1'),
+        razorpay: RAZORPAY,
+        fetchImpl: asFetch(fakePaymentLookup()),
+      }),
+    )
+    expect(wrongOwner.status).toBe(403)
+
+    const wrongOrder = await rejection(
+      verifyPaymentCore({
+        db,
+        uid: MEMBER,
+        registrationId: REGISTRATION_ID,
+        razorpayOrderId: 'order_OLD',
+        razorpayPaymentId: 'pay_1',
+        razorpaySignature: checkoutSign('order_OLD', 'pay_1'),
+        razorpay: RAZORPAY,
+        fetchImpl: asFetch(fakePaymentLookup({ id: 'pay_1', order_id: 'order_OLD', amount: 19900, currency: 'INR', status: 'captured' })),
+      }),
+    )
+    expect(wrongOrder.status).toBe(409)
+
+    const underpaid = await rejection(
+      verifyPaymentCore({
+        db,
+        uid: MEMBER,
+        registrationId: REGISTRATION_ID,
+        razorpayOrderId: 'order_1',
+        razorpayPaymentId: 'pay_1',
+        razorpaySignature: checkoutSign('order_1', 'pay_1'),
+        razorpay: RAZORPAY,
+        fetchImpl: asFetch(fakePaymentLookup({ id: 'pay_1', order_id: 'order_1', amount: 100, currency: 'INR', status: 'captured' })),
+      }),
+    )
+    expect(underpaid.status).toBe(409)
+    expect((await issue('pay_1'))?.reason).toBe('amount_mismatch')
+
+    expect(await registrationData()).toMatchObject({
+      registrationStatus: 'pending_payment',
+      paymentStatus: 'pending',
+    })
   })
 })

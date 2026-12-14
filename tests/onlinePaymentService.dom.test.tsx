@@ -1,7 +1,7 @@
 /**
- * The browser side of order creation: what createRazorpayOrder sends to
- * /api/razorpay-order and how it reports failures. fetch and Firebase Auth are
- * stubbed; nothing leaves the process.
+ * The browser side of order creation & callback verification: what
+ * createRazorpayOrder / verifyRazorpayPayment send to /api/razorpay-* and how
+ * they report failures. fetch and Firebase Auth are stubbed; nothing leaves the process.
  */
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -18,10 +18,16 @@ import {
   createRazorpayOrder,
   OnlinePaymentError,
   openCheckout,
+  verifyRazorpayPayment,
 } from '@/services/onlinePaymentService'
 import type { Registration } from '@/types'
 
 const ORDER = { orderId: 'order_ABC123', amount: 19900, currency: 'INR', keyId: 'rzp_test_public' }
+const CALLBACK = {
+  razorpay_payment_id: 'pay_XYZ789',
+  razorpay_order_id: 'order_ABC123',
+  razorpay_signature: 'a'.repeat(64),
+}
 const fetchMock = vi.fn()
 
 function reply(status: number, body: unknown = {}) {
@@ -110,7 +116,9 @@ describe('openCheckout', () => {
   } as Registration
 
   /** A stand-in for Razorpay's Checkout constructor that records its options. */
-  function stubRazorpay(outcome: 'paid' | 'failed' | 'dismissed') {
+  function stubRazorpay(
+    outcome: 'paid' | 'paid-no-payload' | 'failed' | 'dismissed',
+  ) {
     const seen: Record<string, unknown>[] = []
     class FakeRazorpay {
       private failed?: (response: unknown) => void
@@ -123,18 +131,27 @@ describe('openCheckout', () => {
         this.failed = handler
       }
       open() {
-        if (outcome === 'paid') (this.options.handler as () => void)()
-        else if (outcome === 'failed') this.failed?.({})
-        else (this.options.modal as { ondismiss: () => void }).ondismiss()
+        if (outcome === 'paid') {
+          ;(this.options.handler as (res?: unknown) => void)(CALLBACK)
+        } else if (outcome === 'paid-no-payload') {
+          ;(this.options.handler as (res?: unknown) => void)(undefined)
+        } else if (outcome === 'failed') {
+          this.failed?.({})
+        } else {
+          ;(this.options.modal as { ondismiss: () => void }).ondismiss()
+        }
       }
     }
     vi.stubGlobal('Razorpay', FakeRazorpay)
     return seen
   }
 
-  it('opens Checkout for the server order with UPI apps listed first', async () => {
+  it('opens Checkout for the server order with UPI apps listed first and returns callback payload', async () => {
     const seen = stubRazorpay('paid')
-    await expect(openCheckout(ORDER, REGISTRATION)).resolves.toBe('paid')
+    await expect(openCheckout(ORDER, REGISTRATION)).resolves.toEqual({
+      status: 'paid',
+      response: CALLBACK,
+    })
     const options = seen[0]
     expect(options.key).toBe(ORDER.keyId)
     expect(options.order_id).toBe(ORDER.orderId)
@@ -149,8 +166,54 @@ describe('openCheckout', () => {
     expect(CHECKOUT_DISPLAY.display.preferences.show_default_blocks).toBe(true)
   })
 
+  it('handles missing callback fields defensively without crashing', async () => {
+    stubRazorpay('paid-no-payload')
+    await expect(openCheckout(ORDER, REGISTRATION)).resolves.toEqual({
+      status: 'paid',
+      response: null,
+    })
+  })
+
   it.each(['failed', 'dismissed'] as const)('reports %s without ever claiming payment', async (outcome) => {
     stubRazorpay(outcome)
-    await expect(openCheckout(ORDER, REGISTRATION)).resolves.toBe(outcome)
+    await expect(openCheckout(ORDER, REGISTRATION)).resolves.toEqual({ status: outcome })
+  })
+})
+
+describe('verifyRazorpayPayment', () => {
+  it('POSTs callback payload to /api/razorpay-verify and returns confirmed on 200', async () => {
+    reply(200, { status: 'confirmed' })
+
+    await expect(verifyRazorpayPayment('event-1__user-1', CALLBACK)).resolves.toBe('confirmed')
+
+    const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit]
+    expect(url).toBe('/api/razorpay-verify')
+    expect(init.method).toBe('POST')
+    expect(init.headers).toEqual({
+      'Content-Type': 'application/json',
+      Authorization: 'Bearer id-token-123',
+    })
+    expect(JSON.parse(init.body as string)).toEqual({
+      registrationId: 'event-1__user-1',
+      ...CALLBACK,
+    })
+  })
+
+  it('returns pending_capture on 202 or transient 5xx / network errors', async () => {
+    reply(202, { status: 'pending_capture' })
+    await expect(verifyRazorpayPayment('event-1__user-1', CALLBACK)).resolves.toBe('pending_capture')
+
+    reply(502, { error: 'upstream' })
+    await expect(verifyRazorpayPayment('event-1__user-1', CALLBACK)).resolves.toBe('pending_capture')
+
+    fetchMock.mockRejectedValueOnce(new TypeError('offline'))
+    await expect(verifyRazorpayPayment('event-1__user-1', CALLBACK)).resolves.toBe('pending_capture')
+  })
+
+  it.each([400, 403, 409])('throws verification-failed on %i signature or order rejection', async (status) => {
+    reply(status, { error: 'Payment signature could not be verified.' })
+    const err = await verifyRazorpayPayment('event-1__user-1', CALLBACK).catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(OnlinePaymentError)
+    expect((err as OnlinePaymentError).code).toBe('verification-failed')
   })
 })

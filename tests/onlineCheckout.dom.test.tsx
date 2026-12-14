@@ -1,9 +1,9 @@
 /**
  * The online (Razorpay) checkout button.
  *
- * Razorpay itself, the /api/razorpay-order route and the network are all stubbed: these
- * tests prove what the browser does and, just as important, what it never does
- * (send an amount, or mark anything paid).
+ * Razorpay itself, the /api/razorpay-* routes and the network are all stubbed:
+ * these tests prove what the browser does and, just as important, what it never
+ * does (send an amount, or mark anything paid without server verification).
  */
 
 import type { ReactElement } from 'react'
@@ -19,6 +19,7 @@ const getPaymentSettings = vi.hoisted(() => vi.fn())
 const createRazorpayOrder = vi.hoisted(() => vi.fn())
 const openCheckout = vi.hoisted(() => vi.fn())
 const loadCheckoutScript = vi.hoisted(() => vi.fn())
+const verifyRazorpayPayment = vi.hoisted(() => vi.fn())
 
 vi.mock('@/services/paymentService', () => ({ getPaymentSettings }))
 vi.mock('@/utils/constants', async () => ({
@@ -32,12 +33,18 @@ vi.mock('@/services/onlinePaymentService', async () => ({
   createRazorpayOrder,
   openCheckout,
   loadCheckoutScript,
+  verifyRazorpayPayment,
 }))
 
 import { PaymentPanel } from '@/components/payments/PaymentPanel'
 import { OnlinePaymentError } from '@/services/onlinePaymentService'
 
 const ORDER = { orderId: 'order_ABC123', amount: 19900, currency: 'INR', keyId: 'rzp_test_public' }
+const CALLBACK = {
+  razorpay_payment_id: 'pay_XYZ789',
+  razorpay_order_id: 'order_ABC123',
+  razorpay_signature: 'a'.repeat(64),
+}
 
 function registration(overrides: Partial<Registration> = {}): Registration {
   return {
@@ -73,7 +80,8 @@ beforeEach(() => {
   getPaymentSettings.mockReset().mockResolvedValue({ upiId: 'crewday@okaxis', payeeName: 'CrewDay' })
   createRazorpayOrder.mockReset().mockResolvedValue(ORDER)
   loadCheckoutScript.mockReset().mockResolvedValue(undefined)
-  openCheckout.mockReset().mockResolvedValue('dismissed')
+  openCheckout.mockReset().mockResolvedValue({ status: 'dismissed' })
+  verifyRazorpayPayment.mockReset().mockResolvedValue('pending_capture')
 })
 
 afterEach(() => {
@@ -93,13 +101,16 @@ describe('online checkout button', () => {
     expect(screen.getByText(/unlocks here automatically as soon as razorpay confirms/i)).toBeTruthy()
   })
 
-  it('names the UPI apps and cards', async () => {
+  it('names the UPI apps and cards and lets the person tap them directly', async () => {
     render(<PaymentPanel registration={registration()} />)
     const ways = within(await screen.findByRole('list', { name: /ways to pay/i }))
     for (const name of ['Google Pay', 'PhonePe', 'Paytm', 'Any UPI app']) {
       expect(ways.getByText(name)).toBeTruthy()
     }
     expect(ways.getByText(/cards & netbanking/i)).toBeTruthy()
+
+    fireEvent.click(ways.getByRole('button', { name: 'Google Pay' }))
+    await waitFor(() => expect(openCheckout).toHaveBeenCalledTimes(1))
   })
 
   it('does not appear for a confirmed registration', async () => {
@@ -118,8 +129,19 @@ describe('online checkout button', () => {
     expect(openCheckout.mock.calls[0][0]).toEqual(ORDER)
   })
 
-  it('waits for the server to confirm after a successful payment instead of marking it paid itself', async () => {
-    openCheckout.mockResolvedValue('paid')
+  it('verifies the Razorpay callback on the server and unlocks once confirmed', async () => {
+    openCheckout.mockResolvedValue({ status: 'paid', response: CALLBACK })
+    verifyRazorpayPayment.mockResolvedValue('confirmed')
+    render(<PaymentPanel registration={registration()} />)
+    fireEvent.click(await payButton())
+    expect(await screen.findByText(/payment confirmed! unlocking your qr ticket/i)).toBeTruthy()
+    expect(verifyRazorpayPayment).toHaveBeenCalledWith('event-1__user-1', CALLBACK)
+    expect(screen.queryByRole('button', { name: /^pay /i })).toBeNull()
+  })
+
+  it('waits for the webhook when capture is still pending', async () => {
+    openCheckout.mockResolvedValue({ status: 'paid', response: CALLBACK })
+    verifyRazorpayPayment.mockResolvedValue('pending_capture')
     render(<PaymentPanel registration={registration()} />)
     fireEvent.click(await payButton())
     expect(await screen.findByText(/waiting for razorpay to confirm/i)).toBeTruthy()
@@ -127,9 +149,21 @@ describe('online checkout button', () => {
     expect(screen.queryByRole('button', { name: /^pay /i })).toBeNull()
   })
 
+  it('shows a retryable error if Razorpay callback verification fails', async () => {
+    openCheckout.mockResolvedValue({ status: 'paid', response: CALLBACK })
+    verifyRazorpayPayment.mockRejectedValue(
+      new OnlinePaymentError('verification-failed', 'Payment signature could not be verified.'),
+    )
+    render(<PaymentPanel registration={registration()} />)
+    fireEvent.click(await payButton())
+    expect(await screen.findByText(/signature could not be verified/i)).toBeTruthy()
+    expect(await payButton()).toBeTruthy()
+  })
+
   it('tells the person not to pay twice if confirmation is slow', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true })
-    openCheckout.mockResolvedValue('paid')
+    openCheckout.mockResolvedValue({ status: 'paid', response: CALLBACK })
+    verifyRazorpayPayment.mockResolvedValue('pending_capture')
     render(<PaymentPanel registration={registration()} />)
     fireEvent.click(await payButton())
     await screen.findByText(/waiting for razorpay to confirm/i)
@@ -138,20 +172,22 @@ describe('online checkout button', () => {
   })
 
   it('goes back to idle quietly when the checkout is closed', async () => {
-    openCheckout.mockResolvedValue('dismissed')
+    openCheckout.mockResolvedValue({ status: 'dismissed' })
     render(<PaymentPanel registration={registration()} />)
     fireEvent.click(await payButton())
     await waitFor(() => expect(openCheckout).toHaveBeenCalled())
     expect(await payButton()).toBeTruthy()
     expect(screen.queryByRole('alert')).toBeNull()
+    expect(verifyRazorpayPayment).not.toHaveBeenCalled()
   })
 
   it('reports a declined payment and lets the person try again', async () => {
-    openCheckout.mockResolvedValue('failed')
+    openCheckout.mockResolvedValue({ status: 'failed' })
     render(<PaymentPanel registration={registration()} />)
     fireEvent.click(await payButton())
     expect(await screen.findByText(/did not go through/i)).toBeTruthy()
     expect(await payButton()).toBeTruthy()
+    expect(verifyRazorpayPayment).not.toHaveBeenCalled()
   })
 
   it('explains when online payment is not set up on the server', async () => {

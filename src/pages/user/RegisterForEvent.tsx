@@ -267,8 +267,8 @@ export default function RegisterForEventPage() {
         {event.price > 0 ? (
           <InlineAlert tone="info">
             This is a paid event ({formatPrice(event.price, event.currency)}). Your seat is held
-            for you first, then you pay securely with UPI, card or netbanking on the next screen.
-            The QR ticket activates the moment payment goes through.
+            for you first, then you pay securely with Google Pay, PhonePe, Paytm, any UPI app, card
+            or netbanking on the next screen. Your QR ticket unlocks once payment is confirmed.
           </InlineAlert>
         ) : null}
 
