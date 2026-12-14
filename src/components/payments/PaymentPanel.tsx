@@ -65,6 +65,10 @@ export function PaymentPanel({
 }) {
   const [state, setState] = useState<SettingsState>({ status: 'loading' })
   const pending = registration.registrationStatus === 'pending_payment'
+  // When the deployment has online payments on, Razorpay is the only way to
+  // pay: the seat (and its QR) is confirmed solely by Razorpay's signed
+  // webhook, so paying the organiser directly is not offered.
+  const razorpayOnly = ONLINE_PAYMENTS && !onlineCheckout
   // An explicit slot wins; otherwise the online button appears only when the
   // deployment has switched online payments on.
   const online = onlineCheckout ?? (ONLINE_PAYMENTS ? <OnlineCheckoutButton registration={registration} /> : null)
@@ -73,7 +77,7 @@ export function PaymentPanel({
   const [attempt, setAttempt] = useState(0)
 
   useEffect(() => {
-    if (!pending) return
+    if (!pending || razorpayOnly) return
     let cancelled = false
     getPaymentSettings()
       .then((settings) => {
@@ -85,7 +89,7 @@ export function PaymentPanel({
     return () => {
       cancelled = true
     }
-  }, [pending, attempt])
+  }, [pending, razorpayOnly, attempt])
 
   const retry = () => {
     setState({ status: 'loading' })
@@ -95,6 +99,23 @@ export function PaymentPanel({
   if (!pending) return null
 
   const amountLabel = formatPrice(registration.price, registration.currency)
+
+  if (razorpayOnly) {
+    return (
+      <Card className="mt-6 p-5">
+        <h2 className="font-display text-lg font-bold text-ink-900">Complete your payment</h2>
+        <p className="mt-1 text-sm text-ink-500">
+          Amount to pay{' '}
+          <span className="font-display text-base font-extrabold text-ink-900">{amountLabel}</span>
+        </p>
+        <div className="mt-4">{online}</div>
+        <p className="mt-4 rounded-2xl bg-brand-50 px-4 py-3 text-sm text-brand-700">
+          Your seat is held for you. Your QR ticket unlocks here automatically as soon as Razorpay
+          confirms the payment.
+        </p>
+      </Card>
+    )
+  }
   // UPI only moves rupees; anything else has to be settled with the organiser.
   const payableByUpi = registration.currency === 'INR' && registration.price > 0
 

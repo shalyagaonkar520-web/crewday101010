@@ -8,7 +8,7 @@
 
 import type { ReactElement } from 'react'
 import { MemoryRouter } from 'react-router-dom'
-import { cleanup, fireEvent, render as rtlRender, screen, waitFor } from '@testing-library/react'
+import { cleanup, fireEvent, render as rtlRender, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Registration } from '@/types'
 
@@ -81,13 +81,25 @@ afterEach(() => {
   vi.useRealTimers()
 })
 
-const payButton = () => screen.findByRole('button', { name: /pay .*199.* online/i })
+const payButton = () => screen.findByRole('button', { name: /^pay .*199$/i })
 
 describe('online checkout button', () => {
-  it('shows alongside the UPI option when online payments are switched on', async () => {
+  it('is the only way to pay when online payments are on: no direct UPI to the organiser', async () => {
     render(<PaymentPanel registration={registration()} />)
     expect(await payButton()).toBeTruthy()
-    expect(await screen.findByText(/crewday@okaxis/)).toBeTruthy()
+    expect(screen.queryByText(/crewday@okaxis/)).toBeNull()
+    expect(screen.queryByRole('link', { name: /pay with upi app/i })).toBeNull()
+    expect(getPaymentSettings).not.toHaveBeenCalled()
+    expect(screen.getByText(/unlocks here automatically as soon as razorpay confirms/i)).toBeTruthy()
+  })
+
+  it('names the UPI apps and cards', async () => {
+    render(<PaymentPanel registration={registration()} />)
+    const ways = within(await screen.findByRole('list', { name: /ways to pay/i }))
+    for (const name of ['Google Pay', 'PhonePe', 'Paytm', 'Any UPI app']) {
+      expect(ways.getByText(name)).toBeTruthy()
+    }
+    expect(ways.getByText(/cards & netbanking/i)).toBeTruthy()
   })
 
   it('does not appear for a confirmed registration', async () => {
@@ -110,9 +122,9 @@ describe('online checkout button', () => {
     openCheckout.mockResolvedValue('paid')
     render(<PaymentPanel registration={registration()} />)
     fireEvent.click(await payButton())
-    expect(await screen.findByText(/confirming your seat/i)).toBeTruthy()
+    expect(await screen.findByText(/waiting for razorpay to confirm/i)).toBeTruthy()
     // The pay button is gone while confirming, so it cannot be tapped twice.
-    expect(screen.queryByRole('button', { name: /online/i })).toBeNull()
+    expect(screen.queryByRole('button', { name: /^pay /i })).toBeNull()
   })
 
   it('tells the person not to pay twice if confirmation is slow', async () => {
@@ -120,7 +132,7 @@ describe('online checkout button', () => {
     openCheckout.mockResolvedValue('paid')
     render(<PaymentPanel registration={registration()} />)
     fireEvent.click(await payButton())
-    await screen.findByText(/confirming your seat/i)
+    await screen.findByText(/waiting for razorpay to confirm/i)
     await vi.advanceTimersByTimeAsync(61_000)
     expect(await screen.findByText(/do not pay again/i)).toBeTruthy()
   })
@@ -134,7 +146,7 @@ describe('online checkout button', () => {
     expect(screen.queryByRole('alert')).toBeNull()
   })
 
-  it('reports a declined payment and keeps both options available', async () => {
+  it('reports a declined payment and lets the person try again', async () => {
     openCheckout.mockResolvedValue('failed')
     render(<PaymentPanel registration={registration()} />)
     fireEvent.click(await payButton())
@@ -142,13 +154,13 @@ describe('online checkout button', () => {
     expect(await payButton()).toBeTruthy()
   })
 
-  it('points to UPI when online payment is not set up on the server', async () => {
+  it('explains when online payment is not set up on the server', async () => {
     createRazorpayOrder.mockRejectedValue(
-      new OnlinePaymentError('not-available', 'Online payment is not available right now. Pay by UPI below instead.'),
+      new OnlinePaymentError('not-available', 'Online payment is not available right now. Please try again in a few minutes.'),
     )
     render(<PaymentPanel registration={registration()} />)
     fireEvent.click(await payButton())
-    expect(await screen.findByText(/pay by upi below/i)).toBeTruthy()
+    expect(await screen.findByText(/not available right now/i)).toBeTruthy()
     expect(openCheckout).not.toHaveBeenCalled()
   })
 

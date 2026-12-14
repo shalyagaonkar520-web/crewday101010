@@ -1,6 +1,6 @@
 import { Link } from 'react-router-dom'
 import { useEffect, useRef, useState } from 'react'
-import { CreditCard } from 'lucide-react'
+import { CreditCard, Smartphone } from 'lucide-react'
 import { Button } from '@/components/ui/Button'
 import { REFUND_CUTOFF_HOURS } from '@/utils/constants'
 import { InlineAlert } from '@/components/ui/Feedback'
@@ -19,6 +19,9 @@ type State =
   | { status: 'confirming' }
   | { status: 'slow' }
   | { status: 'error'; message: string }
+
+/** The UPI apps Razorpay Checkout lists first (see CHECKOUT_DISPLAY). */
+const PAY_WITH = ['Google Pay', 'PhonePe', 'Paytm', 'Any UPI app']
 
 /** How long to wait for the server to confirm before telling the person it is slow. */
 const CONFIRM_WAIT_MS = 60_000
@@ -50,7 +53,7 @@ export function OnlineCheckoutButton({ registration }: { registration: Registrat
         setState({ status: 'confirming' })
         timer.current = window.setTimeout(() => setState({ status: 'slow' }), CONFIRM_WAIT_MS)
       } else if (outcome === 'failed') {
-        setState({ status: 'error', message: 'The payment did not go through. You have not been charged; try again or pay by UPI below.' })
+        setState({ status: 'error', message: 'The payment did not go through. You have not been charged; please try again.' })
       } else {
         setState({ status: 'idle' })
       }
@@ -70,7 +73,7 @@ export function OnlineCheckoutButton({ registration }: { registration: Registrat
       <InlineAlert tone={state.status === 'slow' ? 'warning' : 'info'}>
         {state.status === 'slow'
           ? 'Your payment is taking longer than usual to confirm. Keep this page open and do not pay again; your ticket appears here as soon as it is confirmed. If it does not, contact the organiser with your registration ID.'
-          : 'Payment received. Confirming your seat…'}
+          : 'Payment received. Waiting for Razorpay to confirm it; your QR ticket unlocks here automatically.'}
       </InlineAlert>
     )
   }
@@ -80,14 +83,27 @@ export function OnlineCheckoutButton({ registration }: { registration: Registrat
       <Button
         fullWidth
         loading={state.status === 'preparing'}
-        icon={<CreditCard size={17} aria-hidden />}
+        icon={<Smartphone size={17} aria-hidden />}
         onClick={() => void start()}
       >
-        Pay {formatPrice(registration.price, registration.currency)} online
+        Pay {formatPrice(registration.price, registration.currency)}
       </Button>
+      <ul className="mt-3 flex flex-wrap justify-center gap-2" aria-label="Ways to pay">
+        {PAY_WITH.map((name) => (
+          <li
+            key={name}
+            className="rounded-full bg-white px-3 py-1 text-xs font-semibold text-ink-700 ring-1 ring-ink-100"
+          >
+            {name}
+          </li>
+        ))}
+        <li className="inline-flex items-center gap-1 rounded-full bg-white px-3 py-1 text-xs font-semibold text-ink-700 ring-1 ring-ink-100">
+          <CreditCard size={13} aria-hidden /> Cards &amp; netbanking
+        </li>
+      </ul>
       <p className="mt-2 text-center text-xs text-ink-500">
-        Card, UPI or netbanking through Razorpay. Free cancellation up to {REFUND_CUTOFF_HOURS} hours
-        before the event; see the{' '}
+        Secure payment through Razorpay. Free cancellation up to {REFUND_CUTOFF_HOURS} hours before
+        the event; see the{' '}
         <Link to="/refund-policy" className="font-semibold text-brand-600 hover:underline">
           refund policy
         </Link>
