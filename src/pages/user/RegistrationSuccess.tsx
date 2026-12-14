@@ -6,6 +6,7 @@ import { EmptyState, LoadingScreen } from '@/components/ui/Feedback'
 import { QRTicket } from '@/components/qr/QRTicket'
 import { PaymentPanel } from '@/components/payments/PaymentPanel'
 import { subscribeToRegistration } from '@/services/registrationService'
+import { ONLINE_PAYMENTS } from '@/utils/constants'
 import { combineDateTime, formatEventDate, formatTime } from '@/utils/format'
 import type { Registration } from '@/types'
 
@@ -86,7 +87,9 @@ export default function RegistrationSuccessPage() {
         <p className="mt-2 text-ink-500">
           {confirmed
             ? `See you on ${formatEventDate(registration.eventDate)} at ${formatTime(registration.eventStartTime)}.`
-            : 'Pay the organiser below and your QR code activates once they confirm it.'}
+            : ONLINE_PAYMENTS
+              ? 'Pay below with Google Pay, PhonePe, Paytm or a card. Your QR code unlocks as soon as Razorpay confirms the payment.'
+              : 'Pay the organiser below and your QR code activates once they confirm it.'}
         </p>
       </div>
 

@@ -41,8 +41,31 @@ interface CheckoutOptions {
   prefill: { name: string; email: string; contact: string }
   notes: Record<string, string>
   theme: { color: string }
+  config: typeof CHECKOUT_DISPLAY
   handler: () => void
   modal: { ondismiss: () => void }
+}
+
+/**
+ * Checkout layout: a "Pay using UPI" block first, naming Google Pay, PhonePe
+ * and Paytm (on a phone these open the app directly; on a computer Razorpay
+ * offers a QR or UPI ID instead), with Razorpay's usual cards, netbanking and
+ * wallets below. This only changes what Checkout shows first; Razorpay still
+ * decides what the account can accept.
+ */
+export const CHECKOUT_DISPLAY = {
+  display: {
+    blocks: {
+      upi: {
+        name: 'Pay using UPI',
+        instruments: [
+          { method: 'upi', flows: ['intent', 'qr', 'collect'], apps: ['google_pay', 'phonepe', 'paytm'] },
+        ],
+      },
+    },
+    sequence: ['block.upi'],
+    preferences: { show_default_blocks: true },
+  },
 }
 
 interface CheckoutInstance {
@@ -120,7 +143,7 @@ export async function createRazorpayOrder(registrationId: string): Promise<Razor
   if (response.status === 503 || response.status === 404) {
     throw new OnlinePaymentError(
       'not-available',
-      'Online payment is not available right now. Pay by UPI below instead.',
+      'Online payment is not available right now. Please try again in a few minutes.',
     )
   }
   if (response.status === 401) {
@@ -158,6 +181,7 @@ export function openCheckout(
       },
       notes: { registrationId: registration.id },
       theme: { color: '#ec4899' },
+      config: CHECKOUT_DISPLAY,
       handler: () => resolve('paid'),
       modal: { ondismiss: () => resolve('dismissed') },
     })
